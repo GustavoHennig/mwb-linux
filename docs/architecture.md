@@ -62,6 +62,26 @@ The implementation follows the PowerToys MWB protocol for compatibility:
   begins.
 - PowerToys used a fixed salt and IV at 50,000 iterations before 0.101. Set
   `legacy_crypto = true` for a Windows peer pinned to an older build.
+
+PowerToys 0.103.3551 replaced all of the above (PR #52944), and it is what mwb
+speaks by default:
+
+- The dialing end opens with a cleartext hello, `"MWB\x01"`, a byte naming the
+  channel (control or clipboard), a byte naming its role, and 32 random bytes.
+  The accepting end reads the first four bytes: the magic selects this
+  protocol, anything else the AES-CBC one above, so no setting is needed.
+- Both hellos, client first, salt PBKDF2-SHA512 at 100,000 iterations into two
+  32-byte keys: the client sends with the first and receives with the second.
+- Each direction is a sequence of AES-256-GCM records: a two-byte big-endian
+  length (the associated data), the ciphertext, and a 16-byte tag. The nonce
+  is the record's sequence number. Record zero is empty on both sides and
+  proves the keys before anything else is sent.
+- An empty record is the authenticated end of a direction. The clipboard
+  channel relies on it: payloads are exactly as long as declared, with no
+  block padding, and are followed by the marker.
+- Each side sends one `Handshake` carrying its machine ID and name. There is
+  no challenge and no `HandshakeAck`; the records already authenticate both
+  ends, and PowerToys closes the connection if either packet arrives later.
 - Both peers exchange `Handshake` challenges and matching `HandshakeAck`
   responses.
 - A `HeartbeatEx` broadcast registers the Linux machine in the PowerToys

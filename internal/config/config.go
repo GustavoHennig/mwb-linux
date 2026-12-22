@@ -25,9 +25,9 @@ type Config struct {
 
 	// LegacyCrypto selects the stream encryption PowerToys used before 0.101: a
 	// PBKDF2 salt and AES IV both fixed at build time, at 50,000 iterations.
-	// Current PowerToys sends a random salt and IV in the clear ahead of the
-	// ciphertext and derives at 100,000 iterations. nil = current scheme; set
-	// this only when the Windows peer is pinned to an older PowerToys.
+	// nil = detect the peer's protocol from its first bytes, which covers
+	// every later PowerToys; set this only when the Windows peer is pinned to
+	// 0.100.2 or older.
 	LegacyCrypto *bool `toml:"legacy_crypto"`
 
 	// FileDir is retained only so older configs continue to decode. Clipboard

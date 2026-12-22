@@ -28,6 +28,17 @@ type Result struct {
 // size arrives, so an interrupted transfer never leaves behind a file that
 // looks complete.
 func Receive(r io.Reader, dir string, maxSize int64) (*Result, error) {
+	return receive(r, dir, maxSize, true)
+}
+
+// ReceiveExact is Receive for an authenticated (PowerToys 0.103+) stream, which
+// carries exactly the declared number of bytes: PowerToys follows them with an
+// end marker and rejects anything in between.
+func ReceiveExact(r io.Reader, dir string, maxSize int64) (*Result, error) {
+	return receive(r, dir, maxSize, false)
+}
+
+func receive(r io.Reader, dir string, maxSize int64, aligned bool) (*Result, error) {
 	if maxSize <= 0 {
 		maxSize = DefaultMaxSize
 	}
@@ -53,7 +64,7 @@ func Receive(r io.Reader, dir string, maxSize int64) (*Result, error) {
 		// accept path allows. Let append grow against real data instead.
 		body := make([]byte, 0, inlineInitialCap)
 		buf := &limitedBuffer{buf: &body, limit: maxSize}
-		if _, err := readAligned(buf, r, hdr.Size); err != nil {
+		if _, err := copyBody(buf, r, hdr.Size, aligned, true); err != nil {
 			return nil, fmt.Errorf("read inline payload: %w", err)
 		}
 		return &Result{Name: hdr.Name, Size: int64(len(body)), Inline: body}, nil
@@ -83,7 +94,7 @@ func Receive(r io.Reader, dir string, maxSize int64) (*Result, error) {
 		return nil, fmt.Errorf("create %s: %w", part, err)
 	}
 
-	written, copyErr := readAligned(f, r, hdr.Size)
+	written, copyErr := copyBody(f, r, hdr.Size, aligned, true)
 	closeErr := f.Close()
 
 	if copyErr != nil {
@@ -144,6 +155,16 @@ func Sendable(path string, maxSize int64) (int64, error) {
 // Sendable check is a gate, not a guarantee, and the file may have changed
 // between the two.
 func Send(w io.Writer, path string, maxSize int64) error {
+	return send(w, path, maxSize, true)
+}
+
+// SendExact is Send for an authenticated (PowerToys 0.103+) stream, where the
+// body must be the file's exact length.
+func SendExact(w io.Writer, path string, maxSize int64) error {
+	return send(w, path, maxSize, false)
+}
+
+func send(w io.Writer, path string, maxSize int64, aligned bool) error {
 	size, err := Sendable(path, maxSize)
 	if err != nil {
 		return err
@@ -166,7 +187,7 @@ func Send(w io.Writer, path string, maxSize int64) error {
 
 	// Bound the copy by the size already announced. A file growing mid-transfer
 	// must not desynchronise the peer, which stops reading at the declared size.
-	sent, err := writeAligned(w, f, size)
+	sent, err := copyBody(w, f, size, aligned, false)
 	if err != nil {
 		return fmt.Errorf("send body: %w", err)
 	}
@@ -176,6 +197,24 @@ func Send(w io.Writer, path string, maxSize int64) error {
 
 	slog.Info("sent file", "path", path, "bytes", sent)
 	return nil
+}
+
+// copyBody moves exactly size bytes from r to w. aligned selects the CBC
+// transport's block padding: sending zero-fills the final block and receiving
+// keeps only the declared bytes.
+func copyBody(w io.Writer, r io.Reader, size int64, aligned, receiving bool) (int64, error) {
+	if aligned {
+		if receiving {
+			return readAligned(w, r, size)
+		}
+		return writeAligned(w, r, size)
+	}
+	// A short body is reported the same way readAligned reports it.
+	n, err := io.CopyN(w, r, size)
+	if err != nil {
+		return n, fmt.Errorf("%w: got %d of %d bytes", ErrShortBody, n, size)
+	}
+	return n, nil
 }
 
 func removePartial(path string) {

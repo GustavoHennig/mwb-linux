@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Support for the PowerToys 0.103.3551 protocol (PR #52944): an `MWB\x01`
+  hello, AES-256-GCM records keyed per connection, a single `Handshake` per
+  side and an authenticated end of stream on the clipboard channel. PowerToys
+  changed it in place, so the AES-CBC transport no longer connected at all.
+- The peer's protocol is detected from its first bytes. A Windows peer on any
+  PowerToys from 0.101 on keeps working without a setting change.
+
 ## [0.6.5] - 2026-12-22
 
 ### Added

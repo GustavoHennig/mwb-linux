@@ -103,7 +103,7 @@ func ListenFileChannel(port int, securityKey, machineName, allowedHost string, a
 // serveFileChannel completes the handshake on one inbound file connection and
 // hands the positioned stream to the caller's handler.
 func serveFileChannel(raw net.Conn, securityKey, machineName string, activeMachineID func() uint32, onFile InboundFile) {
-	conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout)
+	conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout, streamOpts{isClipboard: true})
 	if err != nil {
 		slog.Error("file channel stream setup failed", "remote", raw.RemoteAddr(), "err", err)
 		return
@@ -132,9 +132,10 @@ func serveFileChannel(raw net.Conn, securityKey, machineName string, activeMachi
 	// random identity created for this file socket is not in its machine pool;
 	// the header must reuse the active control connection's identity.
 	conn.MachineID = controlID
-	ack := &protocol.Packet{Type: protocol.ClipboardPush, Src: controlID}
+	// PowerToys 0.103.3551 only accepts Clipboard from an answering end.
+	ack := &protocol.Packet{Type: protocol.Clipboard, Src: controlID}
 	ack.SetMachineName(machineName)
-	if err := conn.sendChannelHeader(ack); err != nil {
+	if err := conn.acknowledgeFileChannel(ack, first.Type == protocol.ClipboardPush); err != nil {
 		slog.Warn("file channel: could not acknowledge peer",
 			"remote", raw.RemoteAddr(), "err", err)
 		return

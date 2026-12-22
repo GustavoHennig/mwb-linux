@@ -40,7 +40,7 @@ func receivingListener(t *testing.T) (addr string, wait func() string) {
 	stop := make(chan struct{})
 	onFile := func(c *Conn, push bool) {
 		defer wg.Done()
-		res, err := filetransfer.Receive(c.Reader(), dir, filetransfer.DefaultMaxSize)
+		res, err := receiveFile(c, dir)
 		if err != nil {
 			gotErr = err
 			return
@@ -81,6 +81,50 @@ func writeTemp(t *testing.T, name string, body []byte) string {
 
 // The outbound half end to end: clipboard selection, dial, channel header, file
 // header, body, and the peer's write to disk.
+// receiveFile reads a payload the way the clipboard manager does: exactly as
+// declared on the authenticated protocol, block aligned on AES-CBC.
+func receiveFile(c *Conn, dir string) (*filetransfer.Result, error) {
+	if c.Authenticated() {
+		return filetransfer.ReceiveExact(c.Reader(), dir, filetransfer.DefaultMaxSize)
+	}
+	return filetransfer.Receive(c.Reader(), dir, filetransfer.DefaultMaxSize)
+}
+
+// prefixedConn replays bytes already read from conn ahead of the rest.
+type prefixedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (p prefixedConn) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+// acceptCBC waits for a connection that opens with the AES-CBC protocol, as an
+// older PowerToys does. mwb probes for the current protocol first and hangs up
+// on a peer that does not answer it, so that connection is skipped.
+func acceptCBC(t *testing.T, ln net.Listener) net.Conn {
+	t.Helper()
+	for range 3 {
+		raw, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := make([]byte, protocol.MagicSize)
+		_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.ReadFull(raw, prefix)
+		_ = raw.SetReadDeadline(time.Time{})
+		if err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+		if !protocol.IsProtocolMagic(prefix) {
+			return prefixedConn{Conn: raw, r: io.MultiReader(bytes.NewReader(prefix), raw)}
+		}
+		_ = raw.Close()
+	}
+	t.Fatal("no connection opened with the AES-CBC protocol")
+	return nil
+}
+
 func TestFileSender_SendsSingleFile(t *testing.T) {
 	addr, wait := receivingListener(t)
 
@@ -202,7 +246,7 @@ func TestFileSender_AnnouncesAPush(t *testing.T) {
 	stop := make(chan struct{})
 	onFile := func(c *Conn, push bool) {
 		gotPush <- push
-		_, err := filetransfer.Receive(c.Reader(), dir, filetransfer.DefaultMaxSize)
+		_, err := receiveFile(c, dir)
 		receiveDone <- err
 	}
 	if err := ListenFileChannel(port, testKey, "listener", "127.0.0.1", staticMachineID(77), onFile, stop); err != nil {
@@ -248,7 +292,7 @@ func TestFileChannel_HandshakeIsExchangedBothWays(t *testing.T) {
 
 	stop := make(chan struct{})
 	onFile := func(c *Conn, push bool) {
-		_, _ = filetransfer.Receive(c.Reader(), dir, filetransfer.DefaultMaxSize)
+		_, _ = receiveFile(c, dir)
 	}
 	if err := ListenFileChannel(port, testKey, "listener", "127.0.0.1", staticMachineID(77), onFile, stop); err != nil {
 		t.Fatal(err)
@@ -289,14 +333,10 @@ func TestDialFile_SendsRawPasteableChannelHeader(t *testing.T) {
 	}
 	seen := make(chan observed, 1)
 	go func() {
-		raw, acceptErr := ln.Accept()
-		if acceptErr != nil {
-			seen <- observed{err: acceptErr}
-			return
-		}
+		raw := acceptCBC(t, ln)
 		defer func() { _ = raw.Close() }()
 
-		peer, setupErr := newSecureStream(raw, testKey, "windows", 5*time.Second)
+		peer, setupErr := newSecureStream(raw, testKey, "windows", 5*time.Second, streamOpts{legacy: true})
 		if setupErr != nil {
 			seen <- observed{err: setupErr}
 			return
@@ -357,7 +397,7 @@ func TestListenFileChannel_ReceivesAPush(t *testing.T) {
 	stop := make(chan struct{})
 	onFile := func(c *Conn, push bool) {
 		defer wg.Done()
-		res, err := filetransfer.Receive(c.Reader(), dir, filetransfer.DefaultMaxSize)
+		res, err := receiveFile(c, dir)
 		if err != nil {
 			gotErr = err
 			return

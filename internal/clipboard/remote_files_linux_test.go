@@ -40,7 +40,7 @@ func TestHandleFileChannelStagesUntilPaste(t *testing.T) {
 	}
 
 	body := []byte("remote file contents")
-	res, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "proposal.docx", body)), 0)
+	res, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "proposal.docx", body)), 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,11 +64,11 @@ func TestHandleFileChannelKeepsOnlyNewestClipboardItem(t *testing.T) {
 	m.stageRoot = filepath.Join(t.TempDir(), "clipboard")
 	m.setFileClipboard = func(string) error { return nil }
 
-	first, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "first.txt", []byte("one"))), 0)
+	first, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "first.txt", []byte("one"))), 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "second.txt", []byte("two"))), 0)
+	second, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "second.txt", []byte("two"))), 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestHandleFileChannelPublishFailureLeavesNoNewFile(t *testing.T) {
 	m.stageRoot = filepath.Join(t.TempDir(), "clipboard")
 	m.setFileClipboard = func(string) error { return errors.New("selection owner unavailable") }
 
-	_, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "failed.txt", []byte("data"))), 0)
+	_, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, "failed.txt", []byte("data"))), 0, false)
 	if err == nil {
 		t.Fatal("expected publish error")
 	}
@@ -108,7 +108,7 @@ func TestHandleFileChannelPeerErrorLeavesClipboardUntouched(t *testing.T) {
 	}
 
 	name := `C:\Downloads\large.exe - File too big (greater than 100MB), please drag and drop the file instead!`
-	_, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, name, nil)), 0)
+	_, err := m.HandleFileChannel(bytes.NewReader(fileChannelPayload(t, name, nil)), 0, false)
 	if !errors.Is(err, filetransfer.ErrPeerRejected) {
 		t.Fatalf("err = %v, want ErrPeerRejected", err)
 	}

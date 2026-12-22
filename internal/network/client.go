@@ -2,6 +2,7 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -26,8 +27,9 @@ const (
 // Conn represents an established, encrypted MWB connection.
 type Conn struct {
 	raw        net.Conn
-	enc        *protocol.EncryptWriter
-	dec        *protocol.DecryptReader
+	enc        io.Writer
+	dec        io.Reader
+	auth       *protocol.AuthStream // set on PowerToys 0.103.3551 or newer
 	magic      uint32
 	MachineID  uint32
 	RemoteID   uint32
@@ -157,7 +159,47 @@ func newDecryptReader(r io.Reader, securityKey string) (*protocol.DecryptReader,
 // file-transfer channel shares this encrypted prefix but continues differently
 // on the adjacent clipboard port: it sends a raw Clipboard/ClipboardPush DATA
 // struct where the control channel sends a stamped Handshake packet.
-func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
+// streamOpts selects how a secure stream is opened.
+type streamOpts struct {
+	isClient    bool // this end dialed the peer
+	isClipboard bool // clipboard/file channel rather than control
+	legacy      bool // speak the AES-CBC protocol of PowerToys before 0.103.3551
+}
+
+// detectProtocol reads the first bytes an inbound peer sends. PowerToys
+// 0.103.3551 and newer open with the "MWB\\x01" magic; anything else is the
+// AES-CBC protocol. Every PowerToys version writes before it reads, so an
+// accepting end can always tell them apart. The returned reader is positioned
+// where the peer's stream starts, including the bytes already consumed.
+func detectProtocol(raw net.Conn) (io.Reader, bool, error) {
+	prefix := make([]byte, protocol.MagicSize)
+	if _, err := io.ReadFull(raw, prefix); err != nil {
+		return nil, false, fmt.Errorf("read protocol magic: %w", err)
+	}
+	return io.MultiReader(bytes.NewReader(prefix), raw), protocol.IsProtocolMagic(prefix), nil
+}
+
+// machineIDFor returns this machine's identity, creating it on first use so
+// the control and file channels of one process present the same ID.
+func machineIDFor(machineName string) uint32 {
+	machineIDMu.Lock()
+	defer machineIDMu.Unlock()
+	if id, ok := machineIDs[machineName]; ok {
+		return id
+	}
+	var buf [4]byte
+	id := uint32(1)
+	for id == 0 || id == 255 {
+		if _, err := rand.Read(buf[:]); err != nil {
+			break
+		}
+		id = uint32(buf[0])<<24 | uint32(buf[1])<<16 | uint32(buf[2])<<8 | uint32(buf[3])
+	}
+	machineIDs[machineName] = id
+	return id
+}
+
+func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time.Duration, opts streamOpts) (*Conn, error) {
 	if timeout <= 0 {
 		timeout = handshakeTimeout
 	}
@@ -165,8 +207,46 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 		return nil, fmt.Errorf("set handshake deadline: %w", err)
 	}
 
+	// The accepting end learns the peer's protocol from its first bytes; the
+	// dialing end speaks the current one first and redials in legacy mode if
+	// the peer turns out not to understand it (see Connect and DialFile).
+	r := io.Reader(raw)
+	if !opts.legacy && !opts.isClient {
+		var current bool
+		var err error
+		if r, current, err = detectProtocol(raw); err != nil {
+			return nil, err
+		}
+		opts.legacy = !current
+	}
+
 	magic := getCachedMagic(securityKey)
 
+	if !opts.legacy {
+		auth, err := protocol.OpenAuthenticated(raw, r, securityKey, opts.isClient, opts.isClipboard)
+		if err != nil {
+			if errors.Is(err, protocol.ErrAuthFailed) {
+				err = fmt.Errorf("%w (check that key matches the PowerToys security key)", err)
+			}
+			return nil, fmt.Errorf("authenticate stream: %w", err)
+		}
+		return &Conn{
+			raw:       raw,
+			enc:       auth,
+			dec:       auth,
+			auth:      auth,
+			magic:     magic,
+			MachineID: machineIDFor(machineName),
+			LocalName: machineName,
+		}, nil
+	}
+
+	return newCBCStream(raw, securityKey, machineName, magic)
+}
+
+// newCBCStream opens the AES-CBC protocol of PowerToys before 0.103.3551.
+// The deadline and magic number are already set by newSecureStream.
+func newCBCStream(raw net.Conn, securityKey, machineName string, magic uint32) (*Conn, error) {
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
@@ -231,8 +311,8 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 
 // setupConn establishes the control connection: secure stream, then handshake.
 // Outbound connections always take this path.
-func setupConn(raw net.Conn, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
-	c, err := newSecureStream(raw, securityKey, machineName, timeout)
+func setupConn(raw net.Conn, securityKey, machineName string, timeout time.Duration, legacy bool) (*Conn, error) {
+	c, err := newSecureStream(raw, securityKey, machineName, timeout, streamOpts{isClient: true, legacy: legacy})
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +325,13 @@ func setupConn(raw net.Conn, securityKey, machineName string, timeout time.Durat
 // finishControlSetup completes a control connection once the secure stream
 // exists. first is a packet already read from the stream, or nil.
 func (c *Conn) finishControlSetup(machineName string, first *protocol.Packet) error {
-	if err := c.doHandshake(machineName, first); err != nil {
+	var err error
+	if c.auth != nil {
+		err = c.identify(machineName, first)
+	} else {
+		err = c.doHandshake(machineName, first)
+	}
+	if err != nil {
 		return fmt.Errorf("handshake: %w", err)
 	}
 
@@ -266,14 +352,28 @@ func (c *Conn) finishControlSetup(machineName string, first *protocol.Packet) er
 	return nil
 }
 
-// Connect establishes a TCP connection, performs IV exchange and handshake.
+// Connect establishes a TCP connection, authenticates it and handshakes.
+//
+// The current PowerToys protocol is tried first. A peer running PowerToys
+// older than 0.103.3551 answers the hello with the bytes of its AES-CBC
+// stream, which is reported as ErrUnsupportedProtocol; the socket is dropped
+// and the connection is made once more in that older protocol.
 func Connect(addr, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
+	conn, err := dialControl(addr, securityKey, machineName, timeout, false)
+	if !errors.Is(err, protocol.ErrUnsupportedProtocol) {
+		return conn, err
+	}
+	slog.Debug("peer does not speak the current protocol; retrying with the AES-CBC protocol")
+	return dialControl(addr, securityKey, machineName, timeout, true)
+}
+
+func dialControl(addr, securityKey, machineName string, timeout time.Duration, legacy bool) (*Conn, error) {
 	raw, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
 
-	conn, err := setupConn(raw, securityKey, machineName, timeout)
+	conn, err := setupConn(raw, securityKey, machineName, timeout, legacy)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -518,7 +618,7 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 
 				slog.Info("incoming connection", "remote", raw.RemoteAddr())
 
-				conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout)
+				conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout, streamOpts{})
 				if err != nil {
 					slog.Error("incoming stream setup failed", "remote", raw.RemoteAddr(), "err", err)
 					_ = raw.Close()
@@ -547,9 +647,9 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 					// until its 30s receive timeout unless this side answers,
 					// and then reports the channel as rejected. Mirror what MWB
 					// sends from the accepting side: a header naming us.
-					ack := &protocol.Packet{Type: protocol.ClipboardPush, Src: conn.MachineID}
+					ack := &protocol.Packet{Type: protocol.Clipboard, Src: conn.MachineID}
 					ack.SetMachineName(machineName)
-					if err := conn.sendChannelHeader(ack); err != nil {
+					if err := conn.acknowledgeFileChannel(ack, first.Type == protocol.ClipboardPush); err != nil {
 						slog.Warn("file channel: could not acknowledge peer",
 							"remote", raw.RemoteAddr(), "err", err)
 						_ = raw.Close()
@@ -581,6 +681,49 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 	}()
 
 	return connCh, nil
+}
+
+// identify performs the handshake of PowerToys 0.103.3551 and newer. The
+// AES-GCM records already authenticate both machines, so the old
+// challenge/response is gone: each side sends a single Handshake that carries
+// its machine ID and name, and neither may send another afterwards.
+func (c *Conn) identify(machineName string, first *protocol.Packet) error {
+	// An accepting end reads the peer's Handshake before answering, since the
+	// dialing end sends its own and then waits for this one. Both sides always
+	// send exactly one.
+	if err := c.sendIdentification(machineName); err != nil {
+		return err
+	}
+	for i := 0; i < 20; i++ {
+		pkt := first
+		first = nil
+		if pkt == nil {
+			var err error
+			if pkt, err = c.RecvPacket(); err != nil {
+				return fmt.Errorf("recv: %w", err)
+			}
+		}
+		if pkt.Type != protocol.Handshake {
+			continue
+		}
+		if pkt.Src == 0 || pkt.Src == protocol.IDAll || pkt.MachineName() == "" {
+			return fmt.Errorf("peer did not provide a valid machine identification")
+		}
+		c.RemoteName = pkt.MachineName()
+		c.RemoteID = pkt.Src
+		slog.Info("handshake complete", "remote", c.RemoteName, "remoteID", c.RemoteID, "protocol", protocol.ProtocolMagic)
+		return nil
+	}
+	return fmt.Errorf("no Handshake received")
+}
+
+func (c *Conn) sendIdentification(machineName string) error {
+	hs := &protocol.Packet{Type: protocol.Handshake, Src: c.MachineID}
+	hs.SetMachineName(machineName)
+	if err := c.SendPacket(hs); err != nil {
+		return fmt.Errorf("send handshake: %w", err)
+	}
+	return nil
 }
 
 func (c *Conn) doHandshake(machineName string, first *protocol.Packet) error {
@@ -666,6 +809,43 @@ func (c *Conn) Reader() io.Reader { return c.dec }
 
 // Writer exposes the encrypted stream for the same reason.
 func (c *Conn) Writer() io.Writer { return c.enc }
+
+// Authenticated reports whether this stream uses the PowerToys 0.103.3551
+// protocol, whose payloads are exactly as long as declared.
+func (c *Conn) Authenticated() bool { return c.auth != nil }
+
+// FinishWriting ends this direction after a payload has been written. On the
+// authenticated protocol the peer only accepts a payload followed by this end
+// marker; on AES-CBC there is nothing to send.
+func (c *Conn) FinishWriting() error {
+	if c.auth == nil {
+		return nil
+	}
+	return c.auth.CompleteWriting()
+}
+
+// finishFileChannel completes the authenticated clipboard handshake: the side
+// that will only receive ends its own direction, and the side that will send
+// waits for the other end to do so before any payload.
+func (c *Conn) finishFileChannel(receiving bool) error {
+	if c.auth == nil {
+		return nil
+	}
+	if receiving {
+		return c.auth.CompleteWriting()
+	}
+	return c.auth.ReadEnd()
+}
+
+// acknowledgeFileChannel answers the peer's file channel header and, on the
+// authenticated protocol, settles which direction carries the payload.
+// receiving is true when the peer is about to send it.
+func (c *Conn) acknowledgeFileChannel(ack *protocol.Packet, receiving bool) error {
+	if err := c.sendChannelHeader(ack); err != nil {
+		return err
+	}
+	return c.finishFileChannel(receiving)
+}
 
 // SendPacket marshals, stamps, and sends a packet with a 500ms write deadline
 // matching OG MWB's SendTimeout to prevent stuck writes from blocking.
@@ -790,15 +970,29 @@ func (c *Conn) Close() error {
 // Clipboard while pushing leaves both ends waiting to read, and it fails
 // silently: the sender still writes its file into the socket and logs success.
 //
+// Like Connect, the current PowerToys protocol is tried first and a peer that
+// does not understand it is dialled again in the AES-CBC protocol.
+//
 // The returned Conn is positioned for the caller to write the file header and
-// body; the caller owns closing it.
+// body, and FinishWriting must follow the body; the caller owns closing it.
 func DialFile(addr, securityKey, machineName string, machineID uint32, timeout time.Duration) (*Conn, error) {
+	opts := streamOpts{isClient: true, isClipboard: true}
+	c, err := dialFileChannel(addr, securityKey, machineName, machineID, timeout, opts)
+	if !errors.Is(err, protocol.ErrUnsupportedProtocol) {
+		return c, err
+	}
+	slog.Debug("peer does not speak the current protocol; retrying with the AES-CBC protocol")
+	opts.legacy = true
+	return dialFileChannel(addr, securityKey, machineName, machineID, timeout, opts)
+}
+
+func dialFileChannel(addr, securityKey, machineName string, machineID uint32, timeout time.Duration, opts streamOpts) (*Conn, error) {
 	raw, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("dial file channel: %w", err)
 	}
 
-	c, err := newSecureStream(raw, securityKey, machineName, timeout)
+	c, err := newSecureStream(raw, securityKey, machineName, timeout, opts)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -832,6 +1026,11 @@ func DialFile(addr, securityKey, machineName string, machineID uint32, timeout t
 	if reply.Type != protocol.Clipboard && reply.Type != protocol.ClipboardPush {
 		_ = raw.Close()
 		return nil, fmt.Errorf("receive file channel header: unexpected type %d", reply.Type)
+	}
+	// This side pushes, so the peer answers with its end marker.
+	if err := c.finishFileChannel(false); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("file channel handshake: %w", err)
 	}
 	c.RemoteName = reply.MachineName()
 	c.RemoteID = reply.Src

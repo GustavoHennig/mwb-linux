@@ -70,7 +70,7 @@ func TestIsAllowedPeer_DoesNotAuthenticate(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()
 	defer func() { _ = server.Close() }()
-	if _, err := setupConn(client, "TestSecurityKey!!", "linux-test", 50*time.Millisecond); err == nil {
+	if _, err := setupConn(client, "TestSecurityKey!!", "linux-test", 50*time.Millisecond, false); err == nil {
 		t.Error("a peer that never completes the handshake must not be accepted")
 	}
 }
@@ -118,7 +118,7 @@ func TestSetupConnHandshakeDeadline(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	start := time.Now()
-	if _, err := setupConn(client, "TestSecurityKey!!", "linux-test", 50*time.Millisecond); err == nil {
+	if _, err := setupConn(client, "TestSecurityKey!!", "linux-test", 50*time.Millisecond, false); err == nil {
 		t.Fatal("expected stalled handshake to time out")
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {

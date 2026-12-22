@@ -27,7 +27,10 @@ const stagePrefix = "item-"
 // visible Downloads directory: the user's file manager creates the destination
 // file only when the user presses Ctrl+V. Oversized text and images remain
 // in-memory and use their normal clipboard handlers.
-func (m *Manager) HandleFileChannel(r io.Reader, maxSize int64) (*filetransfer.Result, error) {
+//
+// exact selects the byte layout of the stream: PowerToys 0.103.3551 and newer
+// send exactly the declared size, where older versions pad to an AES block.
+func (m *Manager) HandleFileChannel(r io.Reader, maxSize int64, exact bool) (*filetransfer.Result, error) {
 	m.fileMu.Lock()
 	defer m.fileMu.Unlock()
 
@@ -42,7 +45,11 @@ func (m *Manager) HandleFileChannel(r io.Reader, maxSize int64) (*filetransfer.R
 		}
 	}()
 
-	res, err := filetransfer.Receive(r, stageDir, maxSize)
+	receive := filetransfer.Receive
+	if exact {
+		receive = filetransfer.ReceiveExact
+	}
+	res, err := receive(r, stageDir, maxSize)
 	if err != nil {
 		return nil, err
 	}

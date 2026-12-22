@@ -80,5 +80,12 @@ func (fs FileSender) Send(paths []string) error {
 	defer func() { _ = conn.raw.Close() }()
 
 	w := &idleWriter{conn: conn.raw, w: conn.enc, timeout: fileWriteIdleTimeout}
-	return filetransfer.Send(w, path, fs.MaxSize)
+	send := filetransfer.Send
+	if conn.Authenticated() {
+		send = filetransfer.SendExact
+	}
+	if err := send(w, path, fs.MaxSize); err != nil {
+		return err
+	}
+	return conn.FinishWriting()
 }

@@ -28,11 +28,7 @@ func TestConnectionHandshake(t *testing.T) {
 
 	serverDone := make(chan error, 1)
 	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			serverDone <- err
-			return
-		}
+		conn := acceptCBC(t, ln)
 		defer func() { _ = conn.Close() }()
 
 		// Server: create encrypted streams. Send side first, so that neither
@@ -232,7 +228,7 @@ func TestSecureStreamLegacyMode(t *testing.T) {
 			return
 		}
 		defer func() { _ = raw.Close() }()
-		_, err = newSecureStream(raw, securityKey, "windows", 5*time.Second)
+		_, err = newSecureStream(raw, securityKey, "windows", 5*time.Second, streamOpts{legacy: true})
 		peerDone <- err
 	}()
 
@@ -242,7 +238,7 @@ func TestSecureStreamLegacyMode(t *testing.T) {
 	}
 	defer func() { _ = raw.Close() }()
 
-	if _, err := newSecureStream(raw, securityKey, "linux", 5*time.Second); err != nil {
+	if _, err := newSecureStream(raw, securityKey, "linux", 5*time.Second, streamOpts{legacy: true}); err != nil {
 		t.Fatalf("client secure stream in legacy mode: %v", err)
 	}
 	if err := <-peerDone; err != nil {
@@ -250,9 +246,9 @@ func TestSecureStreamLegacyMode(t *testing.T) {
 	}
 }
 
-// TestSecureStreamCurrentMode is the same exchange in the default scheme, where
-// both ends do send a cleartext salt+IV header.
-func TestSecureStreamCurrentMode(t *testing.T) {
+// TestSecureStreamCBCHeaderMode is the exchange PowerToys 0.101 to 0.102 use,
+// where both ends send a cleartext salt+IV header.
+func TestSecureStreamCBCHeaderMode(t *testing.T) {
 	const securityKey = "TestSecurityKey!!"
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -269,7 +265,7 @@ func TestSecureStreamCurrentMode(t *testing.T) {
 			return
 		}
 		defer func() { _ = raw.Close() }()
-		_, err = newSecureStream(raw, securityKey, "windows", 5*time.Second)
+		_, err = newSecureStream(raw, securityKey, "windows", 5*time.Second, streamOpts{legacy: true})
 		peerDone <- err
 	}()
 
@@ -279,7 +275,7 @@ func TestSecureStreamCurrentMode(t *testing.T) {
 	}
 	defer func() { _ = raw.Close() }()
 
-	if _, err := newSecureStream(raw, securityKey, "linux", 5*time.Second); err != nil {
+	if _, err := newSecureStream(raw, securityKey, "linux", 5*time.Second, streamOpts{legacy: true}); err != nil {
 		t.Fatalf("client secure stream: %v", err)
 	}
 	if err := <-peerDone; err != nil {
@@ -364,7 +360,7 @@ func TestSchemeMismatchIsMagicMismatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c, err := newSecureStream(raw, securityKey, "linux", 5*time.Second)
+			c, err := newSecureStream(raw, securityKey, "linux", 5*time.Second, streamOpts{legacy: true})
 			if err != nil {
 				_ = raw.Close()
 				t.Fatalf("secure stream setup: %v", err)
@@ -395,5 +391,16 @@ func TestMagicMismatchHintNamesTheFix(t *testing.T) {
 		if !strings.Contains(legacy, want) {
 			t.Errorf("legacy-mode hint %q does not mention %q", legacy, want)
 		}
+	}
+}
+
+// The identity in the Handshake of the authenticated protocol, and in the file
+// channel header after it, must be the same for the life of the process.
+func TestMachineIDForIsStable(t *testing.T) {
+	if machineIDFor("stable-id") != machineIDFor("stable-id") {
+		t.Error("machine ID changed between calls")
+	}
+	if id := machineIDFor("other-id"); id == machineIDFor("stable-id") && id != 1 {
+		t.Log("two names drew the same random ID; vanishingly unlikely but harmless")
 	}
 }

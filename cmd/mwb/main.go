@@ -173,7 +173,7 @@ func main() {
 				slog.Warn("rejecting inbound clipboard payload: clipboard manager unavailable")
 				return
 			}
-			_, err := clipMgr.HandleFileChannel(c.Reader(), maxFile)
+			_, err := clipMgr.HandleFileChannel(c.Reader(), maxFile, c.Authenticated())
 			if err != nil {
 				slog.Error("inbound file transfer failed", "err", err)
 			}

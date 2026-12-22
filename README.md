@@ -44,7 +44,7 @@ No extra software needed on Windows beyond PowerToys, which bundles Mouse Withou
 - **Clipboard sync** — Copy text or images on one machine, paste on the other
 - **Keyboard forwarding** — Type on your Linux keyboard, text appears on Windows
 - **Full mouse support** — Scroll wheel, horizontal scroll, and side buttons (back/forward)
-- **Encrypted** — AES-256-CBC encryption with PBKDF2 key derivation
+- **Encrypted** — AES-256-GCM authenticated encryption with PBKDF2 key derivation (AES-256-CBC with PowerToys 0.102 or older)
 - **Device isolation** — When controlling Windows, your Linux cursor doesn't move
 - **Dual-mode connection** — Acts as both server and client for fast reconnection
 - **Zero config on Windows** — Works with existing PowerToys MWB setup
@@ -62,9 +62,11 @@ No extra software needed on Windows beyond PowerToys, which bundles Mouse Withou
 
 ## Installation
 
-**PowerToys compatibility:** v0.6.3 defaults to PowerToys 0.101 or newer.
-If Windows runs PowerToys 0.100.2 or older, add `legacy_crypto = true` to
-`~/.config/mwb/config.toml` before upgrading. Keep your existing security key.
+**PowerToys compatibility:** mwb speaks the protocol of PowerToys 0.103.3551
+and newer and falls back to the AES-CBC protocol of older builds by itself,
+so nothing changes in `config.toml`. If Windows runs PowerToys 0.100.2 or
+older, add `legacy_crypto = true` to `~/.config/mwb/config.toml`. Keep your
+existing security key.
 
 ### One-Line Install (Ubuntu/Debian)
 
@@ -214,7 +216,7 @@ In PowerToys MWB, enter the security key and device name to connect.
 MWB Linux implements the full Mouse Without Borders protocol:
 
 1. **Dual-mode connection** — Listens on port 15101 AND connects outbound (first one wins)
-2. **Handshake** — AES-256-CBC encrypted challenge-response with PBKDF2-SHA512 key derivation
+2. **Handshake** — Authenticated AES-256-GCM stream and machine identification with PBKDF2-SHA512 key derivation
 3. **Heartbeats** — Proactive keepalive every 5s prevents Windows from dropping the connection
 4. **Edge detection** — 10ms cursor polling detects screen edges, instant switching with bounce prevention
 5. **Input forwarding** — Mouse (absolute coords) and keyboard (VK codes) sent as MWB packets
@@ -249,8 +251,10 @@ and machines you trust.
 - **No sudo.** Run as your normal user (in the `input` group); `sudo mwb` can
   attach to the wrong session and is unnecessary.
 
-For compatibility, the transport uses the original MWB AES-256-CBC protocol
-rather than a modern authenticated-encryption protocol. Treat the peer-IP check
+With PowerToys 0.103.3551 and newer the transport is the MWB
+AuthenticatedStream: AES-256-GCM records with per-direction keys derived from
+both hellos. With older builds it falls back to the original MWB AES-256-CBC
+protocol, which is not authenticated. Treat the peer-IP check
 as an additional network boundary, not as a replacement for the shared key, and
 keep the client on a trusted network segment.
 
@@ -363,10 +367,9 @@ systemctl --user restart mwb
 
 ### "magic mismatch" in the log
 
-Both sides must use the same security key and the same stream encryption.
-Copy the key from PowerToys again. If Windows runs PowerToys 0.100.2 or older,
-set `legacy_crypto = true` in `config.toml`; on PowerToys 0.101 or newer, remove
-it.
+Copy the key from PowerToys again. The stream encryption is chosen from the
+peer's first bytes, except for PowerToys 0.100.2 or older, which needs
+`legacy_crypto = true` in `config.toml`; on 0.101 or newer, remove it.
 
 ### Cursor bounces back immediately
 
@@ -389,7 +392,7 @@ internal/
   config/             TOML configuration
   input/              Virtual mouse/keyboard via uinput
   network/            TCP connection, encryption, packet send/receive
-  protocol/           MWB packet types, serialization, AES-256-CBC
+  protocol/           MWB packet types, serialization, AES-256-GCM/CBC
 docs/
   README.md           Documentation index
   architecture.md     Runtime design and contributor invariants
